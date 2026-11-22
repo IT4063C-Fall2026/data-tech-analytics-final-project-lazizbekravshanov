@@ -12,10 +12,10 @@
 # 
 # **Stakeholder:** a school counselor who wants to know which students to check on early in the year.
 
-# In[1]:
+# In[ ]:
 
 
-get_ipython().run_line_magic('pip', 'install pandas matplotlib seaborn lxml ucimlrepo')
+get_ipython().run_line_magic('pip', 'install pandas matplotlib seaborn lxml ucimlrepo scikit-learn')
 
 
 # ## Project Question
@@ -24,6 +24,8 @@ get_ipython().run_line_magic('pip', 'install pandas matplotlib seaborn lxml ucim
 # 3. Do social habits like going out and weekend drinking still matter once we account for study time and past failures?
 
 # ## What would an answer look like?
+# **Hypothesis:** students with a low first period grade (G1) and one or more past class failures are much more likely to fail the course. Social habits like going out and alcohol use will matter less than grades and past failures.
+# 
 # * A ranked bar chart showing which signals are most related to failing (final grade G3 below 10 out of 20).
 # * A line chart of fail rate by G1 grade range, showing where the risk jumps.
 # * A simple watch list rule, for example: students with 1 or more past failures and G1 below 10 fail X percent of the time.
@@ -347,21 +349,272 @@ students[["course", "G3", "grade_label", "failed", "no_final_exam", "absences_ca
 # 3. Train with and without the `no_final_exam` students and compare the results.
 # 4. Use one hot encoding (`pd.get_dummies`) for the category columns.
 
+# # Checkpoint 3: Machine Learning
+# 
+# I follow the six step process from class:
+# 1. **Ask:** can we predict early in the year which students will fail (final grade below 10)? This is a **classification** problem with two classes: passed (0) and failed (1).
+# 2. **Prepare:** load the data, look for issues, and split it into training and test sets.
+# 3. **Process:** build a scikit-learn pipeline that imputes, scales, and encodes the data.
+# 4. **Analyze:** train several models and compare them with cross validation.
+# 5. **Evaluate:** test the chosen model on the test set it has never seen.
+# 6. **Share:** explain what the model learned and what a counselor could do with it.
+
+# In[19]:
+
+
+from sklearn.model_selection import train_test_split, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.metrics import (accuracy_score, precision_score, recall_score,
+                             f1_score, make_scorer, classification_report,
+                             ConfusionMatrixDisplay)
+
+
+# ## Prepare: EDA to find issues before modeling
+# 
+# I start again from the raw math and Portuguese data so that all cleaning happens inside the scikit-learn pipeline, not by hand.
+
+# In[20]:
+
+
+ml_df = pd.concat(
+    [math_df.assign(course="Math"), por_df.assign(course="Portuguese")],
+    ignore_index=True,
+)
+ml_df["failed"] = (ml_df["G3"] < 10).astype(int)
+
+print(ml_df.shape)
+print("Missing values:", ml_df.isna().sum().sum())
+print("\nShare of students who passed (0) and failed (1):")
+print(ml_df["failed"].value_counts(normalize=True).round(3))
+print("\nData types:")
+print(ml_df.dtypes.value_counts())
+
+
+# **Issues found and how I handle them:**
+# * **Imbalanced classes:** only 22% of students failed. A model that always says "pass" would be 78% accurate and still useless, so I compare models on **recall** and **F1**, not only accuracy, and use `class_weight="balanced"`.
+# * **Data leakage:** G2 and G3 are grades from later in the year, and G3 is how the target is made. Using them would be cheating, so I remove them. I keep G1 because a school has it early.
+# * **Text columns:** 18 columns are text (like school, Mjob, and yes/no answers), so they need to be encoded as numbers.
+# * **Different scales:** columns like absences (0 to 75) and G1 (0 to 20) have very different ranges, so numeric columns need scaling.
+# * **Missing values:** there are none right now, but I still add an imputer to the pipeline so it works if new student data has gaps.
+# * **Highly related columns:** the Checkpoint 2 heatmap showed that weekday and weekend drinking are strongly related (0.63), and so are mother's and father's education (0.64).
+# 
+# ## Process: add and remove features
+
+# In[21]:
+
+
+# New features: combine columns that are strongly related
+ml_df["total_alcohol"] = ml_df["Dalc"] + ml_df["Walc"]
+ml_df["parent_edu"] = ml_df["Medu"] + ml_df["Fedu"]
+
+# Remove the target, the late grades (leakage), and the columns that were combined
+X = ml_df.drop(columns=["G2", "G3", "failed", "Dalc", "Walc", "Medu", "Fedu"])
+y = ml_df["failed"]
+
+print("Features:", X.shape[1])
+X.head()
+
+
+# I added two features, `total_alcohol` and `parent_edu`, to replace four columns that carried almost the same information. I removed G2 and G3 to avoid leakage.
+# 
+# ## Prepare: split into training and test sets
+# I use an 80/20 split with **stratify=y**. Because only 22% of students failed, a random split could put too few failing students in the test set by chance. Stratifying keeps the same fail rate in both sets, so the test results are fair. `random_state=42` makes the split the same every time I run the notebook.
+
+# In[22]:
+
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+print("Training set:", X_train.shape, " Test set:", X_test.shape)
+print("Fail rate in training set:", round(y_train.mean(), 3))
+print("Fail rate in test set:", round(y_test.mean(), 3))
+
+
+# Both sets have the same 22% fail rate, so the split worked as planned.
+# 
+# ## Process: the scikit-learn pipeline
+# The pipeline has two parts:
+# * **Numeric columns:** fill any missing values with the median, then scale them with `StandardScaler` so every column has a similar range.
+# * **Categorical columns:** fill any missing values with the most common value, then turn them into 0/1 columns with `OneHotEncoder`. `handle_unknown="ignore"` keeps the model from crashing if it sees a new category later.
+# 
+# The pipeline is fit only on the training set, so no information from the test set leaks into the cleaning steps.
+
+# In[23]:
+
+
+numeric_cols = X.select_dtypes(include="number").columns.tolist()
+categorical_cols = X.select_dtypes(exclude="number").columns.tolist()
+
+print("Numeric columns:", len(numeric_cols))
+print("Categorical columns:", len(categorical_cols))
+
+numeric_pipeline = Pipeline([
+    ("impute", SimpleImputer(strategy="median")),
+    ("scale", StandardScaler()),
+])
+
+categorical_pipeline = Pipeline([
+    ("impute", SimpleImputer(strategy="most_frequent")),
+    ("encode", OneHotEncoder(handle_unknown="ignore")),
+])
+
+preprocessor = ColumnTransformer([
+    ("num", numeric_pipeline, numeric_cols),
+    ("cat", categorical_pipeline, categorical_cols),
+])
+
+X_train_prepared = preprocessor.fit_transform(X_train)
+print("Shape after the pipeline:", X_train_prepared.shape)
+
+
+# After encoding, the 30 original features become 57 columns, all numeric and scaled.
+# 
+# ## Analyze: test multiple models with cross validation
+# I compare five models. The baseline always predicts "pass", so any useful model has to beat it. I use 5 fold cross validation on the training set only, so the test set stays untouched until the end.
+
+# In[24]:
+
+
+models = {
+    "Baseline (always pass)": DummyClassifier(strategy="most_frequent"),
+    "Logistic Regression": LogisticRegression(class_weight="balanced", max_iter=1000),
+    "Decision Tree": DecisionTreeClassifier(max_depth=4, class_weight="balanced", random_state=42),
+    "Random Forest": RandomForestClassifier(n_estimators=200, class_weight="balanced", random_state=42),
+    "K-Nearest Neighbors": KNeighborsClassifier(n_neighbors=7),
+}
+
+scoring = {
+    "accuracy": "accuracy",
+    "recall": "recall",
+    "f1": make_scorer(f1_score, zero_division=0),
+}
+
+cv_results = []
+for name, model in models.items():
+    pipe = Pipeline([("prep", preprocessor), ("model", model)])
+    scores = cross_validate(pipe, X_train, y_train, cv=5, scoring=scoring)
+    cv_results.append({
+        "Model": name,
+        "CV accuracy": round(scores["test_accuracy"].mean(), 3),
+        "CV recall": round(scores["test_recall"].mean(), 3),
+        "CV F1": round(scores["test_f1"].mean(), 3),
+    })
+
+pd.DataFrame(cv_results).sort_values("CV F1", ascending=False)
+
+
+# **What the cross validation shows:**
+# * The baseline gets 78% accuracy but 0 recall, which proves accuracy alone is misleading here.
+# * Random Forest, Logistic Regression, and the Decision Tree all do much better, with F1 scores around 0.70 to 0.73.
+# * K-Nearest Neighbors finds only about a third of the failing students, so it is the weakest real model.
+
+# In[25]:
+
+
+test_results = []
+for name, model in models.items():
+    pipe = Pipeline([("prep", preprocessor), ("model", model)])
+    pipe.fit(X_train, y_train)
+    pred = pipe.predict(X_test)
+    test_results.append({
+        "Model": name,
+        "Accuracy": round(accuracy_score(y_test, pred), 3),
+        "Precision": round(precision_score(y_test, pred, zero_division=0), 3),
+        "Recall": round(recall_score(y_test, pred), 3),
+        "F1": round(f1_score(y_test, pred, zero_division=0), 3),
+    })
+
+pd.DataFrame(test_results).sort_values("F1", ascending=False)
+
+
+# ## Evaluate: choosing a model
+# The test set results match the cross validation, which means the models are not overfitting. Random Forest has a slightly higher F1, but I chose **Logistic Regression**:
+# * Its F1 is almost the same (0.708 vs 0.712 on the test set).
+# * It has higher **recall** (0.87 vs 0.80), so it catches more students who will fail. For an early warning tool, missing a struggling student is worse than checking in on a student who would have passed.
+# * It is easy to explain. A counselor can see which factors raise or lower a student's risk.
+
+# In[26]:
+
+
+final_model = Pipeline([
+    ("prep", preprocessor),
+    ("model", LogisticRegression(class_weight="balanced", max_iter=1000)),
+])
+final_model.fit(X_train, y_train)
+y_pred = final_model.predict(X_test)
+
+print(classification_report(y_test, y_pred, target_names=["Passed", "Failed"]))
+
+ConfusionMatrixDisplay.from_predictions(
+    y_test, y_pred, display_labels=["Passed", "Failed"], cmap="Blues"
+)
+plt.title("Logistic Regression: test set results")
+plt.show()
+
+
+# On the 209 test students, the model found 40 of the 46 students who failed (87% recall). It also flagged some students who passed, which is an acceptable trade off for an early warning tool, since a check in from a counselor does no harm.
+# 
+# ## Share: what the model learned
+
+# In[27]:
+
+
+feature_names = final_model.named_steps["prep"].get_feature_names_out()
+coefs = pd.Series(final_model.named_steps["model"].coef_[0], index=feature_names)
+top_coefs = coefs.reindex(coefs.abs().sort_values(ascending=False).index).head(10)
+
+plt.figure(figsize=(9, 5))
+top_coefs.sort_values().plot(kind="barh", color="steelblue")
+plt.title("Top 10 factors in the Logistic Regression model")
+plt.xlabel("Effect on the chance of failing (positive = higher risk)")
+plt.show()
+
+
+# The first period grade (G1) is by far the strongest factor: a higher G1 means a much lower chance of failing. Being in the math course, attending the smaller MS school, and past class failures raise the risk. A few father's job categories also show up, but those groups are small, so I don't rely on them. Alcohol use is not in the top 10, which matches what I found in Checkpoint 2.
+# 
+# **Answer to my project questions:** a school can predict most failing students early in the year using the first period grade and past failures. A simple rule for counselors is to check in with any student who has a low G1 or at least one past failure.
+# 
+# **Limitations and next steps:**
+# * About 382 students appear in both the math and Portuguese data, so the same student can be in both the training and test sets. A next step is to split by student instead of by row.
+# * The data comes from only two schools in Portugal, so the model may not work the same way for other schools.
+# * I could tune the model settings (for example with `GridSearchCV`) and test the model with and without the students who had a final grade of 0.
+
 # ## Prior Feedback and Updates
-# **Feedback received:** [write the feedback you got from your peer reviewer or the instructor here]
+# **Feedback received (Checkpoint 1 peer review on GitHub):** my reviewer liked the topic, the stakeholder, and the questions, and said using two datasets from the same study makes merging easier. They suggested two improvements:
+# * State the hypothesis more directly, for example that students with lower G1 grades and past failures are more likely to fail.
+# * Add Markdown cells that explain each step before the code, so the notebook is easier to follow.
+# 
+# **Changes made based on this feedback:**
+# * I added a clear, one sentence hypothesis at the top of the "What would an answer look like?" section. My Checkpoint 3 model supports it: G1 and past failures are among the strongest factors, and alcohol is weak.
+# * In Checkpoints 2 and 3, every code step now has a Markdown cell before it explaining what I am doing and a short write up after it explaining the result.
+# 
+# **Feedback received (Checkpoint 2 peer review):** my reviewer liked the topic but said the question could be too broad. Many things can cause a student to fail, not only alcohol, such as family, poverty, location, and school support. They also asked how a school could actually notice these warning signs early, and whether this is a school level or a country level issue.
 # 
 # **Changes made:**
-# * Added a combined `students` table so both classes can be compared in every chart.
-# * Explained clearly that the math and Portuguese files come from the same study and how they are linked.
-# * Added a data cleaning section and a plan for the machine learning model.
+# * In Checkpoint 2, I added a combined `students` table, explained how the math and Portuguese files are linked, and added a data cleaning section and a machine learning plan.
+# * In Checkpoint 3, my model uses all the available factors (family, parents' education, school support, absences, past failures, and more), not only alcohol, which addresses the concern that the question focused too much on drinking.
+# * To answer how a school can notice warning signs early, I limited the model to information a school has early in the year (G1 and background data) and removed the later grades G2 and G3.
+# * The results show that alcohol is a weak signal compared to the first period grade and past failures. I also note in my limitations that the data only covers two schools in Portugal, so the results may not apply to other countries.
 
 # ## Resources and References
 # * Cortez, P. and Silva, A. (2008). Using Data Mining to Predict Secondary School Student Performance.
 # * UCI Machine Learning Repository, Student Performance: https://archive.ics.uci.edu/dataset/320/student+performance
 # * Kaggle, Student Alcohol Consumption: https://www.kaggle.com/datasets/uciml/student-alcohol-consumption
 # * Wikipedia, Academic grading in Portugal: https://en.wikipedia.org/wiki/Academic_grading_in_Portugal
+# * scikit-learn documentation (pipelines, model selection, and metrics): https://scikit-learn.org/stable/user_guide.html
+# 
 
-# In[19]:
+# In[28]:
 
 
 # ⚠️ Make sure you run this cell at the end of your notebook before every submission!
