@@ -13,8 +13,8 @@ I combined three data sources: the Kaggle Student Alcohol Consumption file (math
 **Files:**
 * `source.ipynb`: the full project notebook
 * `assets/interactive_*.html`: the interactive charts, which open in any browser
-* Presentation video: (add your link here)
-* Presentation slides: (add your link here)
+* Presentation video: ()
+* Presentation slides: ()
 
 ## Self Assessment and Reflection
 
