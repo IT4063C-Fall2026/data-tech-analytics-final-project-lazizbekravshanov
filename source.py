@@ -15,7 +15,7 @@
 # In[ ]:
 
 
-get_ipython().run_line_magic('pip', 'install pandas matplotlib seaborn lxml ucimlrepo scikit-learn')
+get_ipython().run_line_magic('pip', 'install pandas matplotlib seaborn lxml ucimlrepo scikit-learn plotly')
 
 
 # ## Project Question
@@ -250,6 +250,63 @@ print("Correlation:", round(both_df["G3_mat"].corr(both_df["G3_por"]), 2))
 
 
 # **Visualization 6: Math vs Portuguese grades.** For the 382 students in both classes, the correlation is 0.48. Students who do well in one class usually do well in the other, but not always. Many students pass Portuguese and fail math (the top left area), so a student's risk should be checked per class, not just per student. The column of points at math grade 0 shows the same 0 grade issue from Visualization 1.
+
+# ### Interactive Visualizations
+# The six charts above are static. The next two charts are interactive (made with Plotly), so you can hover over any point or square to see the exact numbers, zoom in, and click the legend to hide or show a course.
+# 
+# > Note: GitHub does not show Plotly charts. To use them, open the notebook in VS Code or Jupyter. I also save each chart as an HTML file in the `assets` folder, which opens in any browser.
+
+# In[ ]:
+
+
+import plotly.express as px
+
+fig = px.scatter(
+    students,
+    x="G1",
+    y="G3",
+    color="course",
+    opacity=0.6,
+    hover_data=["failures", "absences", "studytime", "school"],
+    title="First period grade (G1) vs final grade (G3)",
+    labels={"G1": "First period grade (G1)", "G3": "Final grade (G3)"},
+)
+fig.add_hline(y=9.5, line_dash="dash", line_color="red",
+              annotation_text="Pass line (10)")
+fig.write_html("assets/interactive_g1_vs_g3.html", include_plotlyjs="cdn")
+fig.show()
+
+
+# **Visualization 7: G1 vs final grade (interactive).** Almost every student sits close to a straight line, which shows that the first period grade is a strong preview of the final grade. Hovering over the points below the red pass line shows that many of them also have past failures or many absences. The dots at a final grade of 0 are the students who did not take the final exam.
+
+# In[ ]:
+
+
+risk_table = students.pivot_table(
+    index="failures",
+    columns="G1_band",
+    values="failed",
+    aggfunc="mean",
+    observed=True,
+)
+
+fig = px.imshow(
+    risk_table.round(2),
+    text_auto=True,
+    color_continuous_scale="Reds",
+    title="Fail rate by first period grade (G1) and past failures",
+    labels={"x": "First period grade range (G1)",
+            "y": "Past class failures",
+            "color": "Fail rate"},
+)
+# treat the grade ranges and failure counts as labels, not dates or numbers
+fig.update_xaxes(type="category")
+fig.update_yaxes(type="category")
+fig.write_html("assets/interactive_risk_heatmap.html", include_plotlyjs="cdn")
+fig.show()
+
+
+# **Visualization 8: Risk heatmap (interactive).** Each square is the fail rate for one group of students. The darkest squares are in the bottom left, where students have a low G1 and past failures. Students with a G1 of 12 or higher almost never fail, even if they failed a class before. The one dark square at a G1 of 12 to 13 with 2 past failures is only a single student, so I don't read much into it. This heatmap is the basis for the watch list rule in the final summary.
 
 # ## Data Cleaning and Transformation
 # 
@@ -588,6 +645,39 @@ plt.show()
 # * About 382 students appear in both the math and Portuguese data, so the same student can be in both the training and test sets. A next step is to split by student instead of by row.
 # * The data comes from only two schools in Portugal, so the model may not work the same way for other schools.
 # * I could tune the model settings (for example with `GridSearchCV`) and test the model with and without the students who had a final grade of 0.
+
+# # Final Summary and Conclusion
+# 
+# ## A simple watch list rule
+# A counselor does not need to run a model to use these results. The code below tests a simple rule: **check in with any student whose first period grade (G1) is below 10, or who has failed a class before.**
+
+# In[ ]:
+
+
+students["on_watch_list"] = (students["G1"] < 10) | (students["failures"] >= 1)
+
+watch_summary = students.groupby("on_watch_list")["failed"].agg(["size", "mean"])
+watch_summary.columns = ["students", "fail_rate"]
+print(watch_summary.round(3))
+
+caught = students.loc[students["on_watch_list"], "failed"].sum() / students["failed"].sum()
+print("\nShare of all failing students that the rule catches:", round(caught, 3))
+
+
+# The rule puts about a third of the students on the watch list. More than half of those students fail the year, compared with only about 4% of the students not on the list. The rule catches about 88% of all failing students, which is close to the 87% recall of the logistic regression model, but it is much easier for a school to use.
+# 
+# ## Answers to my project questions
+# 1. **Which early signals best predict failing?** The first period grade (G1) is by far the strongest signal, followed by past class failures. Absences and study time matter a little. Alcohol use is a weak signal.
+# 2. **How early can we tell?** Very early. After the first grading period, students with a G1 of 0 to 7 failed most of the time, and students with a G1 of 12 or higher almost never failed. The risky middle group is a G1 of 8 to 11.
+# 3. **Do social habits still matter?** Not much. Once G1 and past failures are in the model, going out and alcohol use are not among the top 10 factors.
+# 
+# **Hypothesis check:** my hypothesis was supported. Students with a low G1 and past failures are much more likely to fail, and social habits matter less than grades.
+# 
+# ## Challenges and what I learned
+# * **Combining the data:** the math and Portuguese files have no student ID, so I had to match students on 13 background columns. I learned that merging without a clear key needs careful checking.
+# * **The grade 0 group:** 53 students had a final grade of 0 but real grades earlier. This taught me to look at odd values before modeling instead of just removing them.
+# * **Imbalanced classes:** only 22% of students failed, so accuracy alone was misleading. I learned to use recall and F1 and to pick the model that catches more failing students.
+# * **Data leakage:** G2 and G3 come too late in the year to be early warnings, so I removed them. I learned that a model is only useful if it uses information that is available at the time the decision is made.
 
 # ## Prior Feedback and Updates
 # **Feedback received (Checkpoint 1 peer review on GitHub):** my reviewer liked the topic, the stakeholder, and the questions, and said using two datasets from the same study makes merging easier. They suggested two improvements:
